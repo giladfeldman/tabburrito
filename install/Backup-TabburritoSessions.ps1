@@ -54,6 +54,59 @@ function Test-AppRunning {
     [bool](Get-Process -Name 'tabburrito' -ErrorAction SilentlyContinue)
 }
 
+# The app keeps two browser profiles, 'main' (the services) and 'shell' (its own
+# buttons). Only the files of 'main' carry the logins.
+$RequiredLoginFiles = [ordered]@{
+    'Cookies'    = '^main\\EBWebView\\[^\\]+\\(Network\\)?Cookies$'
+    'Login Data' = '^main\\EBWebView\\[^\\]+\\Login Data$'
+    'IndexedDB'  = '^main\\EBWebView\\[^\\]+\\IndexedDB\\.+'
+}
+
+# Names of the required login files that are not in the list of relative paths.
+function Get-MissingLoginFiles {
+    param([string[]]$RelativePaths)
+    foreach ($name in $RequiredLoginFiles.Keys) {
+        if (-not (@($RelativePaths) -match $RequiredLoginFiles[$name])) { $name }
+    }
+}
+
+# Files that are locked whenever a browser is open and hold nothing of the user.
+function Test-IsLockFile {
+    param([string]$RelativePath)
+    return ((Split-Path -Leaf $RelativePath) -in @('lockfile', 'LOCK', 'SingletonLock'))
+}
+
+# Unpacks next to the sessions, checks the result, and only then swaps folders,
+# so a broken archive leaves the present sessions where they are.
+function Restore-SessionArchive {
+    param([string]$ArchivePath, [string]$TargetDir, [string]$Stamp)
+
+    $incoming = "$TargetDir.incoming-$Stamp"
+    New-Item -ItemType Directory -Path $incoming | Out-Null
+    try {
+        Expand-Archive -LiteralPath $ArchivePath -DestinationPath $incoming -ErrorAction Stop
+        $names = @(Get-ChildItem -LiteralPath $incoming -Recurse -File -Force |
+                   ForEach-Object { $_.FullName.Substring($incoming.Length).TrimStart('\') })
+        $missing = @(Get-MissingLoginFiles -RelativePaths $names)
+        if ($missing) { throw "it holds no login data ($($missing -join ', '))" }
+    } catch {
+        throw "The backup cannot be used: $($_.Exception.Message). Your present sessions were not touched. The unpacked files are in $incoming"
+    }
+
+    $aside = $null
+    if (Test-Path -LiteralPath $TargetDir) {
+        $aside = "$TargetDir.replaced-$Stamp"
+        Move-Item -LiteralPath $TargetDir -Destination $aside -ErrorAction Stop
+    }
+    try {
+        Move-Item -LiteralPath $incoming -Destination $TargetDir -ErrorAction Stop
+    } catch {
+        if ($aside) { Move-Item -LiteralPath $aside -Destination $TargetDir -ErrorAction Stop }
+        throw
+    }
+    return $aside
+}
+
 # --- Restore ---------------------------------------------------------------
 if ($Restore) {
     if (-not $Path) {
@@ -66,16 +119,8 @@ if ($Restore) {
 
     if (Test-AppRunning) { Write-Error 'Close Tabburrito before restoring.' }
 
-    # Preserve whatever is currently there before overwriting it.
-    if (Test-Path -LiteralPath $DataDir) {
-        $stamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
-        $aside = "$DataDir.replaced-$stamp"
-        Move-Item -LiteralPath $DataDir -Destination $aside
-        Write-Host "Existing sessions moved aside to: $aside" -ForegroundColor Yellow
-    }
-
-    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-    Expand-Archive -LiteralPath $Path -DestinationPath $DataDir -Force
+    $aside = Restore-SessionArchive -ArchivePath $Path -TargetDir $DataDir -Stamp (Get-Date -Format 'yyyy-MM-dd_HHmmss')
+    if ($aside) { Write-Host "Existing sessions moved aside to: $aside" -ForegroundColor Yellow }
     Write-Host "Restored sessions from $Path" -ForegroundColor Green
     return
 }
@@ -195,7 +240,7 @@ Write-Host 'Verifying archive...' -ForegroundColor Cyan
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $verifyErrors = New-Object System.Collections.Generic.List[string]
-$authFound    = @{}
+$goodEntries  = New-Object System.Collections.Generic.List[string]
 $verifiedCount = 0
 
 # Per-entry CRCs are read straight from the zip's central directory.
@@ -236,11 +281,6 @@ for ($n = 0; $n -lt 256; $n++) {
 }
 
 $expectedCrcs = Get-ZipEntryCrcs -Path $zipPath
-# Files that must be present for a restore to actually preserve logins.
-# IndexedDB matters as much as Cookies: WhatsApp keeps its session keys
-# there, and without it a restore still means re-scanning the QR code.
-$requiredAuth = @('Cookies', 'Login Data', 'IndexedDB')
-
 try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
@@ -286,9 +326,7 @@ try {
                 continue
             }
 
-            foreach ($needle in $requiredAuth) {
-                if ($entry.FullName -like "*$needle*") { $authFound[$needle] = $true }
-            }
+            $goodEntries.Add($key)
         }
     } finally { $zip.Dispose() }
 } catch {
@@ -302,8 +340,10 @@ if ($verifyErrors.Count) {
     Write-Error "Archive failed CRC verification on $($verifyErrors.Count) entry(ies) - deleted, previous backup kept. $detail"
 }
 
-$missingAuth = $requiredAuth | Where-Object { -not $authFound[$_] }
-if ($missingAuth -and -not $Full) {
+# IndexedDB matters as much as Cookies: WhatsApp keeps its session keys
+# there, and without it a restore still means re-scanning the QR code.
+$missingAuth = @(Get-MissingLoginFiles -RelativePaths $goodEntries)
+if ($missingAuth) {
     # A zip that verifies cleanly but has no login data would restore nothing
     # useful - exactly the false-confidence case this whole script exists for.
     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -313,11 +353,17 @@ if ($missingAuth -and -not $Full) {
 Write-Host ("  Verified: {0:N0} entries, CRC OK, login data present." -f $verifiedCount) -ForegroundColor Green
 
 # Keep only the newest backup. Pruning happens AFTER verification above, so a
-# corrupt new archive never displaces a good older one.
-Get-ChildItem -LiteralPath $BackupDir -Filter '*.zip' |
-    Sort-Object LastWriteTime -Descending |
-    Select-Object -Skip 1 |
-    Remove-Item -Force -ErrorAction SilentlyContinue
+# corrupt new archive never displaces a good older one. An archive with files
+# missing, or taken while the app was open, displaces nothing either.
+$notCopied = @($skipped | Where-Object { -not (Test-IsLockFile $_) })
+if ($notCopied.Count -or $Force) {
+    Write-Host '  Older backups were kept: this one may be incomplete.' -ForegroundColor Yellow
+} else {
+    Get-ChildItem -LiteralPath $BackupDir -Filter '*.zip' |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip 1 |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ''
 Write-Host 'Backup complete.' -ForegroundColor Green

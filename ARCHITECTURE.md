@@ -68,7 +68,7 @@ The WebView2 shell owns:
 - per-service navigation
 - LinkedIn ad/noise filtering
 - cookie/consent banner suppression on every service tab
-- external-link handoff to the system default browser
+- external-link handoff to the system default browser (web, mail, phone, SMS, WhatsApp and map links; anything else is refused)
 - portable WebView2 storage location
 - single-instance behavior
 - window/tray behavior where supported by Tauri

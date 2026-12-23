@@ -10,5 +10,5 @@
 - The repo is public: no internal paths, project names or recovery manifests.
 <!-- rules:end -->
 
-Every past incident, one card each (22 so far): [lessons/INDEX.md](lessons/INDEX.md) - grep it, never read it whole.
+Every past incident, one card each (24 so far): [lessons/INDEX.md](lessons/INDEX.md) - grep it, never read it whole.
 New lesson: add a card + one INDEX line (`lessons-split.py add LESSONS.md --title T --body-file B`), and a rule above only if it changes what to do.

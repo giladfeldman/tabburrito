@@ -58,7 +58,10 @@ if (-not (Test-IsAdministrator)) {
 }
 
 Write-Log "Disabling Claude Cowork VM features by policy"
-New-Item -Path $PolicyPath -Force | Out-Null
+# -Force on an existing key would erase the other policies stored in it.
+if (-not (Test-Path -LiteralPath $PolicyPath)) {
+    New-Item -Path $PolicyPath -Force | Out-Null
+}
 New-ItemProperty `
     -Path $PolicyPath `
     -Name "secureVmFeaturesEnabled" `

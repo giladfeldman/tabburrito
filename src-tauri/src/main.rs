@@ -740,12 +740,15 @@ const COOKIE_CONSENT_JS: &str = r#"
 
     // "Reject", "Reject all", "Decline optional cookies", "Essential only",
     // "Continue without accepting" (the EU-style refusal label), …
-    const REJECT_RE = /^(reject|decline|refuse|deny|disagree)\b|^(only\s+)?(strictly\s+)?(necessary|essential)\b|^no,?\s*thanks$|^continue without (accepting|agreeing)/i;
+    // The WHOLE label has to be made of consent words: "Decline invitation" or
+    // "Decline call" is an action on the user's own data, never a cookie choice.
+    const REJECT_RE = /^(i\s+)?(reject|decline|refuse|deny|disagree)(\s+(all|any|the|these|of|use|to|and|&|optional|other|additional|tracking|analytics|advertising|marketing|third[- ]party|non[- ]?essential|non[- ]?necessary|unnecessary|cookies?|consent|close|continue))*[.!]?$|^(only\s+)?(strictly\s+)?(necessary|essential)(\s+cookies)?(\s+only)?$|^no,?\s*thanks$|^continue without (accepting|agreeing)(\s+cookies)?$/i;
     // "Accept", "Accept all", "Allow all", "I agree", "Got it", …
     const ACCEPT_RE = /^(accept|allow|agree|i agree|got it|ok|okay)\b/i;
 
     const MIN_REMAINING = 400;  // chars of other page text that must survive
     const MAX_CLICKS = 3;       // reject clicks per document, ever
+    const MAX_BANNER = 3000;    // chars; a cookie banner is short, a feed is not
     let clicks = 0;
     const clickedControls = new WeakSet();
 
@@ -816,6 +819,9 @@ const COOKIE_CONSENT_JS: &str = r#"
         let el = host;
         let best = null;
         for (let i = 0; i < 12 && el && el !== document.body; i++) {
+            if ((el.textContent || '').length > MAX_BANNER) return null;
+            // A place to write in means a chat or a post, not a banner.
+            if (el.querySelector('textarea, [contenteditable="true"], [role="textbox"]')) return null;
             const c = classify(el);
             if (c.reject || c.accept) { best = el; break; }
             el = el.parentElement;
@@ -1906,28 +1912,59 @@ fn external_link_bootstrap_js(internal_hosts: &[&str]) -> String {
                 __tbDebugLog('B', 'bootstrap.js:showSaveFilePicker', 'polyfill showSaveFilePicker called', {{
                     suggestedName: suggested
                 }});
-                let chunks = [];
+                let saved = new Blob([]);
                 return {{
                     kind: 'file',
                     name: suggested,
                     async getFile() {{
-                        return new File(chunks, suggested);
+                        return new File([saved], suggested);
                     }},
-                    async createWritable() {{
-                        return {{
+                    async createWritable(options) {{
+                        // `parts` joined is the file so far, `size` its length,
+                        // `pos` where the next write lands.
+                        let parts = (options && options.keepExistingData) ? [saved] : [];
+                        let size = parts.length ? saved.size : 0;
+                        let pos = 0;
+                        function resize(to) {{
+                            if (to < size) parts = [new Blob(parts).slice(0, to)];
+                            else if (to > size) parts.push(new Uint8Array(to - size));
+                            size = to;
+                        }}
+                        function offset(value, name) {{
+                            if (!Number.isInteger(value) || value < 0) {{
+                                throw new TypeError(name + ' must be a whole number of bytes');
+                            }}
+                            return value;
+                        }}
+                        const stream = {{
                             async write(data) {{
                                 if (data == null) return;
+                                if (typeof data === 'object' && data.type === 'seek') return stream.seek(data.position);
+                                if (typeof data === 'object' && data.type === 'truncate') return stream.truncate(data.size);
                                 if (typeof data === 'object' && data.type === 'write') {{
-                                    chunks.push(data.data);
-                                }} else {{
-                                    chunks.push(data);
+                                    if (data.position != null) pos = offset(data.position, 'position');
+                                    data = data.data;
                                 }}
+                                const piece = new Blob([data]);
+                                if (pos > size) resize(pos);
+                                if (pos === size) {{
+                                    parts.push(piece);
+                                }} else {{
+                                    const all = new Blob(parts);
+                                    parts = [all.slice(0, pos), piece, all.slice(pos + piece.size)];
+                                }}
+                                pos += piece.size;
+                                size = Math.max(size, pos);
                             }},
-                            async seek() {{}},
-                            async truncate() {{}},
-                            async abort() {{ chunks = []; }},
+                            async seek(position) {{ pos = offset(position, 'position'); }},
+                            async truncate(to) {{
+                                resize(offset(to, 'size'));
+                                if (pos > size) pos = size;
+                            }},
+                            async abort() {{ parts = []; size = 0; pos = 0; }},
                             async close() {{
-                                const blob = new Blob(chunks);
+                                const blob = new Blob(parts);
+                                saved = blob;
                                 const objectUrl = URL.createObjectURL(blob);
                                 const a = document.createElement('a');
                                 a.href = objectUrl;
@@ -1943,6 +1980,7 @@ fn external_link_bootstrap_js(internal_hosts: &[&str]) -> String {
                                 }});
                             }}
                         }};
+                        return stream;
                     }}
                 }};
             }};
@@ -2719,16 +2757,37 @@ fn redirect_wrapper_destination(url: &url::Url) -> Option<String> {
         .or_else(|| whatsapp_link_destination(url))
 }
 
-fn normalize_external_url(url: &url::Url) -> String {
-    if let Some(destination) = redirect_wrapper_destination(url) {
-        return destination;
-    }
+/// Kinds of address that may be handed to Windows (or to `open`/`xdg-open`).
+/// Everything else is refused.
+const EXTERNAL_SCHEMES: &[&str] = &[
+    "http", "https", "mailto", "tel", "sms", "whatsapp", "geo",
+];
 
-    url.as_str().to_string()
+fn is_openable_externally(url: &url::Url) -> bool {
+    EXTERNAL_SCHEMES.contains(&url.scheme())
+        && (!matches!(url.scheme(), "http" | "https") || url.host_str().is_some())
+}
+
+/// The address to open outside the app, or None when nothing may be opened.
+///
+/// A redirect page ("you are leaving ...") is skipped only when what it points
+/// at is itself a permitted address; otherwise the redirect page is opened.
+fn external_target(url: &url::Url) -> Option<String> {
+    let target = redirect_wrapper_destination(url)
+        .and_then(|destination| url::Url::parse(&destination).ok())
+        .filter(is_openable_externally)
+        .or_else(|| is_openable_externally(url).then(|| url.clone()))?;
+    // Passed on in encoded form: mailto: and similar addresses keep quotes and
+    // spaces as they are.
+    Some(target.as_str().replace('"', "%22").replace(' ', "%20"))
 }
 
 fn open_external_url(url: &url::Url) {
-    let target = normalize_external_url(url);
+    let Some(target) = external_target(url) else {
+        #[cfg(debug_assertions)]
+        eprintln!("[Tabburrito] refused to open a {}: address", url.scheme());
+        return;
+    };
     #[cfg(target_os = "windows")]
     {
         let _spawn_result = std::process::Command::new("rundll32")
@@ -2789,7 +2848,7 @@ fn navigation_decision(service: &Service, url: &url::Url) -> NavigationDecision 
             }
         }
         "about" | "data" | "blob" | "devtools" => NavigationDecision::AllowInWebview,
-        _ => NavigationDecision::OpenExternal,
+        _ => NavigationDecision::DenySilently,
     }
 }
 
@@ -2798,6 +2857,36 @@ fn should_open_in_service(service: &Service, url: &url::Url) -> bool {
         navigation_decision(service, url),
         NavigationDecision::AllowInWebview
     )
+}
+
+/// Checks an address that is about to be stored as a tab's own address: it has
+/// to be a web page of that service. http is raised to https.
+fn service_home_url(service: &Service, raw: &str) -> Result<url::Url, String> {
+    let mut parsed = url::Url::parse(raw).map_err(|e| format!("{}: {e}", service.id))?;
+    if parsed.scheme() == "http" {
+        let _ = parsed.set_scheme("https");
+    }
+    if parsed.scheme() != "https" || !should_open_in_service(service, &parsed) {
+        return Err(format!(
+            "{}: the address must be an https page of that service",
+            service.id
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Same check for a whole set, as found in a backup. Tabs this version does not
+/// know are left out; one bad address refuses the set, so nothing is half applied.
+fn checked_service_urls(
+    urls: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut checked = HashMap::new();
+    for (id, raw) in urls {
+        if let Some(service) = service_by_id(id) {
+            checked.insert(id.clone(), service_home_url(service, raw)?.to_string());
+        }
+    }
+    Ok(checked)
 }
 
 fn handle_navigation(service: &Service, url: &url::Url) -> bool {
@@ -2880,10 +2969,7 @@ fn create_service_webview(app: &tauri::AppHandle, service: &'static Service) -> 
         .get_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
     let (position, size) = service_bounds(&window);
-    let url: url::Url = service
-        .url
-        .parse()
-        .map_err(|e: url::ParseError| e.to_string())?;
+    let url = resolve_service_url(app, service)?;
 
     let navigation_service_nav = service;
     let navigation_service_window = service;
@@ -3172,10 +3258,8 @@ async fn refresh_service(app: tauri::AppHandle, label: String) -> Result<(), Str
 
 #[tauri::command]
 async fn navigate_service(app: tauri::AppHandle, label: String, url: String) -> Result<(), String> {
-    let service = service_by_id(&label);
-    if let Some(svc) = service {
-        create_service_webview(&app, svc)?;
-    }
+    let svc = service_by_id(&label).ok_or_else(|| "unknown service id".to_string())?;
+    create_service_webview(&app, svc)?;
     if let Some(wv) = app.get_webview(&label) {
         let parsed: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
         if parsed.as_str() == "about:blank" {
@@ -3183,17 +3267,12 @@ async fn navigate_service(app: tauri::AppHandle, label: String, url: String) -> 
             app.state::<WebviewState>().set_loaded(&label, false);
             return Ok(());
         }
-        if let Some(svc) = service {
-            if should_open_in_service(svc, &parsed) {
-                set_service_url_override(&app, &label, parsed.as_str());
-                wv.navigate(parsed).map_err(|e| e.to_string())?;
-                app.state::<WebviewState>().set_loaded(&label, true);
-            } else {
-                open_external_url(&parsed);
-            }
-        } else {
-            wv.navigate(parsed).map_err(|e| e.to_string())?;
+        if let Ok(home) = service_home_url(svc, parsed.as_str()) {
+            set_service_url_override(&app, &label, home.as_str());
+            wv.navigate(home).map_err(|e| e.to_string())?;
             app.state::<WebviewState>().set_loaded(&label, true);
+        } else {
+            open_external_url(&parsed);
         }
     }
     Ok(())
@@ -3201,9 +3280,8 @@ async fn navigate_service(app: tauri::AppHandle, label: String, url: String) -> 
 
 #[tauri::command]
 async fn zoom_service(app: tauri::AppHandle, label: String, zoom: f64) -> Result<(), String> {
-    if let Some(svc) = service_by_id(&label) {
-        create_service_webview(&app, svc)?;
-    }
+    let svc = service_by_id(&label).ok_or_else(|| "unknown service id".to_string())?;
+    create_service_webview(&app, svc)?;
     if let Some(wv) = app.get_webview(&label) {
         wv.set_zoom(zoom).map_err(|e| e.to_string())?;
     }
@@ -3462,15 +3540,8 @@ fn dir_size(path: &std::path::Path) -> u64 {
 
 #[tauri::command]
 async fn set_service_url(app: tauri::AppHandle, service_id: String, url: String) -> Result<(), String> {
-    if service_by_id(&service_id).is_none() {
-        return Err("unknown service id".to_string());
-    }
-    let parsed: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
-    if let Some(svc) = service_by_id(&service_id) {
-        if !should_open_in_service(svc, &parsed) {
-            return Err("service URL must be internal to that service".to_string());
-        }
-    }
+    let svc = service_by_id(&service_id).ok_or_else(|| "unknown service id".to_string())?;
+    let parsed = service_home_url(svc, &url)?;
     set_service_url_override(&app, &service_id, parsed.as_str());
     Ok(())
 }
@@ -3488,8 +3559,16 @@ async fn backup_portable_state(app: tauri::AppHandle) -> Result<String, String> 
 }
 
 #[tauri::command]
-async fn restore_portable_state(app: tauri::AppHandle, payload: String) -> Result<(), String> {
-    let parsed: PortableStatePayload = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+async fn restore_portable_state(
+    app: tauri::AppHandle,
+    payload: String,
+) -> Result<PortableStatePayload, String> {
+    let mut parsed: PortableStatePayload =
+        serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    parsed.service_urls = checked_service_urls(&parsed.service_urls)?;
+    // Returned to the page: it holds the lasting copy of these settings and
+    // sends that copy back at the next start.
+    let applied = parsed.clone();
     app.state::<AppPrefsState>().set_unload_secs(parsed.unload_seconds);
     app.state::<ServiceUrlState>().replace(parsed.service_urls);
     app.state::<LinkedInSortState>().set(&parsed.linkedin_sort);
@@ -3503,7 +3582,7 @@ async fn restore_portable_state(app: tauri::AppHandle, payload: String) -> Resul
         .replace_per_service(parsed.service_mutes);
     apply_mute_to_all_services(&app);
     apply_linkedin_sort_to_webview(&app);
-    Ok(())
+    Ok(applied)
 }
 
 #[tauri::command]

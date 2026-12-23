@@ -364,7 +364,12 @@ async function applyProfile(name) {
   dndUntil = Number(s.dndUntil) || 0;
   resourceMode = s.resourceMode || resourceMode;
   if (profile.portablePayload && window.__TAURI__) {
-    await window.__TAURI__.core.invoke('restore_portable_state', { payload: profile.portablePayload }).catch(() => {});
+    const refused = await applyPortableState(profile.portablePayload);
+    if (refused) window.alert('Profile "' + name + '": its tab addresses were not restored. ' + refused);
+    // The profile's own sidebar settings win over the ones in its backup.
+    notifyServices = Array.isArray(s.notifyServices) ? s.notifyServices : notifyServices;
+    notifyModes = s.notifyModes || notifyModes;
+    unloadSeconds = Number(s.unloadSeconds) || unloadSeconds;
   }
   saveState();
   document.body.classList.toggle('dark', isDark);
@@ -378,6 +383,32 @@ async function applyProfile(name) {
     await window.__TAURI__.core.invoke('set_unload_seconds', { seconds: unloadSeconds }).catch(() => {});
   }
   if (activeService) await showService(activeService);
+}
+
+// Applies a portable backup. This page and the URL bar hold the lasting copy of
+// these settings and send it to the app at every start, so the restored values
+// have to be written there too. Returns '' or the reason it was refused.
+async function applyPortableState(payload) {
+  let state;
+  try {
+    state = await window.__TAURI__.core.invoke('restore_portable_state', { payload });
+  } catch (err) {
+    return String(err) || 'unknown error';
+  }
+  unloadSeconds = Number(state.unloadSeconds) || unloadSeconds;
+  SERVICES.forEach(({ id }) => {
+    const tracked = (state.notifyTracked || {})[id];
+    if (tracked === undefined) return;
+    if (!tracked) notifyModes[id] = 'off';
+    else if ((notifyModes[id] || 'off') === 'off') notifyModes[id] = 'full';
+  });
+  notifyServices = SERVICES.filter(s => (notifyModes[s.id] || 'off') !== 'off').map(s => s.id);
+  saveState();
+  await window.__TAURI__.event.emit('tb-portable-restored', {
+    serviceUrls: state.serviceUrls || {},
+    linkedinSort: state.linkedinSort,
+  });
+  return '';
 }
 
 async function exportPortableBackup() {
@@ -399,7 +430,14 @@ async function restorePortableBackup() {
   if (!window.__TAURI__) return;
   const payload = window.prompt('Paste portable backup JSON');
   if (!payload) return;
-  await window.__TAURI__.core.invoke('restore_portable_state', { payload }).catch(() => {});
+  const refused = await applyPortableState(payload);
+  if (refused) {
+    window.alert('Nothing was restored. ' + refused);
+    return;
+  }
+  updateMemoryButton();
+  updateNotifyIndicators();
+  window.alert('Backup restored.');
 }
 
 async function showService(id) {

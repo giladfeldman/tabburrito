@@ -1,12 +1,12 @@
 [CmdletBinding()]
 param(
-    [int]$AcIdleMinutes = 0,
-    [int]$BatteryIdleMinutes = 30,
-    [int]$PollSeconds = 60,
-    [int]$WorkGraceMinutes = 45,
-    [int]$NewProcessGraceMinutes = 20,
-    [double]$ProtectedCpuSecondsPerPoll = 1.0,
-    [int]$SystemBusyPercent = 25,
+    [ValidateRange(0, 10080)][int]$AcIdleMinutes = 0,
+    [ValidateRange(0, 10080)][int]$BatteryIdleMinutes = 30,
+    [ValidateRange(1, 3600)][int]$PollSeconds = 60,
+    [ValidateRange(0, 10080)][int]$WorkGraceMinutes = 45,
+    [ValidateRange(0, 10080)][int]$NewProcessGraceMinutes = 20,
+    [ValidateRange(0, 100000)][double]$ProtectedCpuSecondsPerPoll = 1.0,
+    [ValidateRange(0, 100)][int]$SystemBusyPercent = 25,
     [string[]]$ProtectedProcessNames = @(
         "codex",
         "Codex",
@@ -115,6 +115,19 @@ if (-not ([System.Management.Automation.PSTypeName]"SmartTimeoutNative").Type) {
 $ES_CONTINUOUS = [Convert]::ToUInt32("80000000", 16)
 $ES_SYSTEM_REQUIRED = [Convert]::ToUInt32("00000001", 16)
 
+# GetLastInputInfo gives a 32-bit tick count that starts again at 0 every 49.7
+# days, while GetTickCount64 does not, so only the low 32 bits can be compared.
+function ConvertTo-IdleSeconds {
+    param([uint64]$TickNow, [uint32]$LastInputTick)
+
+    $range = [long]4294967296
+    $elapsed = [long]($TickNow % [uint64]$range) - [long]$LastInputTick
+    if ($elapsed -lt 0) { $elapsed += $range }
+    # Input that arrived between the two readings looks like almost a full turn.
+    if ($elapsed -gt ($range - 60000)) { return [double]0 }
+    return [double]($elapsed / 1000)
+}
+
 function Get-UserIdleSeconds {
     $info = New-Object SmartTimeoutNative+LASTINPUTINFO
     $info.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($info)
@@ -124,7 +137,7 @@ function Get-UserIdleSeconds {
     }
 
     $tickNow = [SmartTimeoutNative]::GetTickCount64()
-    return [math]::Max(0, ($tickNow - [uint64]$info.dwTime) / 1000)
+    return (ConvertTo-IdleSeconds -TickNow $tickNow -LastInputTick $info.dwTime)
 }
 
 function Get-OnBattery {
@@ -187,7 +200,7 @@ try {
         $idleLimitMinutes = if ($onBattery) { $BatteryIdleMinutes } else { $AcIdleMinutes }
         $hibernateAllowed = $idleLimitMinutes -gt 0
         $idleLimitLabel = if ($hibernateAllowed) { "${idleLimitMinutes}m" } else { "disabled" }
-        $userIdleMinutes = [math]::Round((Get-UserIdleSeconds / 60), 1)
+        $userIdleMinutes = [math]::Round(((Get-UserIdleSeconds) / 60), 1)
         $systemCpu = Get-SystemCpuPercent
         $protected = @(Get-ProtectedProcesses)
         $protectedCpuDelta = 0.0

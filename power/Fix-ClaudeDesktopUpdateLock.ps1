@@ -128,7 +128,10 @@ function Set-ClaudeAutoUpdatePolicy {
     }
 
     try {
-        New-Item -Path $CurrentUserPolicyPath -Force -ErrorAction Stop | Out-Null
+        # -Force on an existing key would erase the other policies stored in it.
+        if (-not (Test-Path -LiteralPath $CurrentUserPolicyPath)) {
+            New-Item -Path $CurrentUserPolicyPath -Force -ErrorAction Stop | Out-Null
+        }
         New-ItemProperty `
             -Path $CurrentUserPolicyPath `
             -Name "disableAutoUpdates" `
@@ -144,7 +147,10 @@ function Set-ClaudeAutoUpdatePolicy {
             return $false
         }
 
-        New-Item -Path $MachinePolicyPath -Force -ErrorAction Stop | Out-Null
+        # -Force on an existing key would erase the other policies stored in it.
+        if (-not (Test-Path -LiteralPath $MachinePolicyPath)) {
+            New-Item -Path $MachinePolicyPath -Force -ErrorAction Stop | Out-Null
+        }
         New-ItemProperty `
             -Path $MachinePolicyPath `
             -Name "disableAutoUpdates" `
@@ -166,6 +172,10 @@ function Set-ClaudeAutoUpdatePolicy {
 
 if ($DisableAutoUpdates -and $EnableAutoUpdates) {
     throw "Use either -DisableAutoUpdates or -EnableAutoUpdates, not both."
+}
+
+if ($StatusOnly -and ($DisableAutoUpdates -or $EnableAutoUpdates)) {
+    throw "-StatusOnly only reports. Run it on its own, or leave it out to change the policy."
 }
 
 if ($DisableAutoUpdates) {

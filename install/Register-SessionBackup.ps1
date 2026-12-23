@@ -13,7 +13,7 @@
     failure the user would learn to ignore.
 
     Backups land in %LOCALAPPDATA%\Tabburrito\Backups and the script already
-    prunes to the 10 most recent, so this will not grow without bound.
+    keeps only the newest complete one, so this will not grow without bound.
 
     Registered via schtasks + task XML rather than Register-ScheduledTask,
     which fails with "Access is denied" on this machine even for a per-user
@@ -35,7 +35,7 @@
 param(
     [ValidateSet('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')]
     [string]$Day = 'Sunday',
-    [ValidatePattern('^\d{2}:\d{2}$')]
+    [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')]
     [string]$At = '13:00',
     [switch]$Remove
 )
@@ -51,7 +51,13 @@ if ($Remove) {
     # stderr when the task is already absent, and in PS 5.1 the 2>&1 form turns
     # that into a NativeCommandError which $ErrorActionPreference='Stop' makes
     # terminating - i.e. an idempotent -Remove would crash.
+    & schtasks /Query /TN $TaskName 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "There is no scheduled task '$TaskName'." -ForegroundColor Yellow
+        return
+    }
     & schtasks /Delete /TN $TaskName /F 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Error "The scheduled task '$TaskName' could not be removed (schtasks exit code $LASTEXITCODE)." }
     Write-Host "Removed scheduled task '$TaskName'." -ForegroundColor Green
     return
 }
@@ -59,6 +65,10 @@ if ($Remove) {
 if (-not (Test-Path -LiteralPath $BackupScript)) {
     Write-Error "Backup script not found: $BackupScript"
 }
+
+# A folder or user name may hold &, which has a meaning in XML.
+$xmlUser   = [System.Security.SecurityElement]::Escape("$env:USERDOMAIN\$env:USERNAME")
+$xmlScript = [System.Security.SecurityElement]::Escape($BackupScript)
 
 $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -78,7 +88,7 @@ $xml = @"
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$env:USERDOMAIN\$env:USERNAME</UserId>
+      <UserId>$xmlUser</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -95,7 +105,7 @@ $xml = @"
   <Actions Context="Author">
     <Exec>
       <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$BackupScript" -SkipIfRunning</Arguments>
+      <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$xmlScript" -SkipIfRunning</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -127,7 +137,7 @@ try {
 Write-Host ''
 Write-Host "Registered scheduled task '$TaskName'." -ForegroundColor Green
 Write-Host "  Runs    : $Day at $At (skipped when Tabburrito is open)"
-Write-Host "  Backups : $env:LOCALAPPDATA\Tabburrito\Backups (10 most recent kept)"
+Write-Host "  Backups : $env:LOCALAPPDATA\Tabburrito\Backups (the newest complete one is kept)"
 Write-Host ''
 Write-Host 'Back up now with:' -ForegroundColor DarkGray
 Write-Host "  powershell -ExecutionPolicy Bypass -File `"$BackupScript`"" -ForegroundColor DarkGray

@@ -195,32 +195,51 @@ window.addEventListener('storage', (e) => {
   }
 });
 
+// True when the app accepted the address as that tab's own address.
 async function pushServiceUrlToRust(id, url) {
-  if (!window.__TAURI__) return;
-  await window.__TAURI__.core.invoke('set_service_url', {
-    serviceId: id,
-    url: url,
-  }).catch(() => {});
+  if (!window.__TAURI__) return true;
+  try {
+    await window.__TAURI__.core.invoke('set_service_url', { serviceId: id, url: url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// An address typed by the user. One that belongs to another site is opened in
+// the browser by navigate_service, and the tab keeps the address it had.
+async function submitUrl(id, typed) {
+  const svc = SERVICES.find(s => s.id === id);
+  if (!svc || !typed) return;
+  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : 'https://' + typed;
+  if (await pushServiceUrlToRust(id, url)) {
+    if (svc.url && svc.url !== url) lastGoodUrls[id] = svc.url;
+    svc.url = url;
+    saveState();
+  } else if (id === currentService) {
+    document.getElementById('url-input').value = svc.url;
+  }
+  if (window.__TAURI__) {
+    window.__TAURI__.core.invoke('navigate_service', { label: id, url: url }).catch(() => {});
+  }
+}
+
+// Values from a restored backup, already checked by the app.
+function applyRestoredState({ serviceUrls, linkedinSort } = {}) {
+  SERVICES.forEach(svc => {
+    svc.url = (serviceUrls || {})[svc.id] || DEFAULT_SERVICE_URLS[svc.id];
+  });
+  if (linkedinSort) linkedinFeedSort = linkedinSort === 'top' ? 'top' : 'recent';
+  saveState();
+  updateFeedSortToggle();
+  const svc = SERVICES.find(s => s.id === currentService);
+  if (svc) document.getElementById('url-input').value = svc.url;
 }
 
 // Init
 document.getElementById('url-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && currentService) {
-    let url = e.target.value.trim();
-    if (!url.startsWith('http')) url = 'https://' + url;
-    const svc = SERVICES.find(s => s.id === currentService);
-    if (svc) {
-      const prev = svc.url;
-      if (prev && prev !== url) lastGoodUrls[currentService] = prev;
-      svc.url = url;
-    }
-    saveState();
-    if (window.__TAURI__) {
-      pushServiceUrlToRust(currentService, url);
-      window.__TAURI__.core.invoke('navigate_service', {
-        label: currentService, url: url,
-      }).catch(() => {});
-    }
+    submitUrl(currentService, e.target.value.trim());
   }
 });
 
@@ -350,7 +369,13 @@ if (window.__TAURI__) {
   syncLinkedInFocus();
   LANG_FILTER_SERVICES.forEach(syncLangFilter);
   SERVICES.forEach(svc => {
-    pushServiceUrlToRust(svc.id, svc.url);
+    pushServiceUrlToRust(svc.id, svc.url).then((accepted) => {
+      if (accepted) return;
+      // Stored by an older version without a check: go back to the default.
+      svc.url = DEFAULT_SERVICE_URLS[svc.id];
+      saveState();
+      if (svc.id === currentService) document.getElementById('url-input').value = svc.url;
+    });
   });
   if (window.__TAURI__?.event?.listen) {
     window.__TAURI__.event.listen('tb-active-service', (event) => {
@@ -358,6 +383,10 @@ if (window.__TAURI__) {
       const id = payload.serviceId || payload.service_id;
       if (!id || id === currentService) return;
       updateForService(id);
+    }).catch(() => {});
+
+    window.__TAURI__.event.listen('tb-portable-restored', (event) => {
+      applyRestoredState(event.payload || {});
     }).catch(() => {});
 
     // The settings panel owns no state of its own — LinkedIn sort and the
